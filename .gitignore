@@ -1,0 +1,6 @@
+# Dart specific
+.dart_tool/
+pubspec.lock
+
+build
+pubspec_overrides.yaml

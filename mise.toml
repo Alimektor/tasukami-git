@@ -1,0 +1,179 @@
+# Works for any Dart package: programs from bin/ are compiled, and a package
+# without them is checked as a library. The results are in build/<os>.
+[tasks.build]
+description = "Build the project for an OS (the current one by default)"
+usage = '''
+arg "[os]" help="Target OS" {
+  choices "macos" "linux" "windows" "android" "ios"
+}
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s nullglob
+
+fail() {
+    echo "build: ${1}" >&2
+    exit 1
+}
+
+current_os() {
+    case "$(uname -s)" in
+        Darwin) echo macos ;;
+        Linux) echo linux ;;
+        MINGW* | MSYS* | CYGWIN*) echo windows ;;
+        *) fail "unknown OS: $(uname -s)" ;;
+    esac
+}
+
+# Prints a program that imports all public files of the library.
+library_check() {
+    local file number=0
+    for file in lib/*.dart; do
+        number=$((number + 1))
+        echo "import 'package:${name}/${file#lib/}' as lib${number};"
+    done
+    echo "void main() {}"
+}
+
+compile() {
+    local extension=""
+    if [[ "${os}" == windows ]]; then
+        extension=".exe"
+    fi
+    dart compile exe --target-os="${os}" -o "${out}/${2}${extension}" "${1}"
+}
+
+# Dart can not compile for Android and iOS itself, so the library is added to
+# a temporary Flutter application.
+build_mobile() {
+    local app="${work_dir}/check_app"
+    command -v flutter >/dev/null || fail "flutter is not found in PATH"
+
+    library_check > "${work_dir}/main.dart"
+    flutter create --empty --no-pub --platforms="${os}" --project-name=check_app "${app}" >/dev/null
+    mv "${work_dir}/main.dart" "${app}/lib/main.dart"
+    (cd "${app}" && flutter pub add "${name}" --path "${root}")
+
+    if [[ "${os}" == android ]]; then
+        (cd "${app}" && flutter build apk --release --target-platform=android-arm64)
+        cp "${app}/build/app/outputs/flutter-apk/app-release.apk" "${out}/check.apk"
+    else
+        # New versions of Xcode do not support iOS 13, the default of Flutter.
+        perl -pi -e 's/(IPHONEOS_DEPLOYMENT_TARGET = )13\.0/${1}15.0/' \
+            "${app}/ios/Runner.xcodeproj/project.pbxproj"
+        (cd "${app}" && flutter build ios --release --no-codesign)
+        rm -rf "${out}/check.app"
+        cp -R "${app}/build/ios/iphoneos/Runner.app" "${out}/check.app"
+    fi
+}
+
+root="${PWD}"
+os="${usage_os:-$(current_os)}"
+name="$(sed -n 's/^name: *//p' pubspec.yaml)"
+out="build/${os}"
+programs=(bin/*.dart)
+work_dir="$(mktemp -d)"
+trap 'rm -rf "${work_dir}" "${out}/check.dart"' EXIT
+
+if [[ "${os}" == android || "${os}" == ios ]]; then
+    if [[ -n "${programs[*]:-}" ]]; then
+        fail "terminal programs can not be built for ${os}"
+    fi
+    mkdir -p "${out}"
+    build_mobile
+else
+    mkdir -p "${out}"
+    dart pub get
+    if [[ -n "${programs[*]:-}" ]]; then
+        for program in "${programs[@]}"; do
+            compile "${program}" "$(basename "${program}" .dart)"
+        done
+    else
+        library_check > "${out}/check.dart"
+        compile "${out}/check.dart" check
+    fi
+fi
+echo "Done: ${out}"
+'''
+
+[tasks.bump]
+description = "Raise the version in pubspec.yaml"
+hide = true
+usage = '''
+arg "<part>" help="Part of the version" {
+  choices "major" "minor" "patch"
+}
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+old="$(sed -n 's/^version: *//p' pubspec.yaml)"
+if [[ ! "${old}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    echo "Expected a version like 1.2.3, found '${old}'" >&2
+    exit 1
+fi
+major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}" patch="${BASH_REMATCH[3]}"
+
+case "${usage_part?}" in
+    major) new="$((major + 1)).0.0" ;;
+    minor) new="${major}.$((minor + 1)).0" ;;
+    patch) new="${major}.${minor}.$((patch + 1))" ;;
+esac
+
+# "sed -i" works differently on macOS and Linux.
+content="$(sed "s/^version:.*/version: ${new}/" pubspec.yaml)"
+printf '%s\n' "${content}" > pubspec.yaml
+echo "${old} -> ${new}. Describe ${new} in CHANGELOG.md."
+'''
+
+[tasks.upbuild]
+description = "Raise the patch version: 0.1.0 -> 0.1.1"
+run = [{ task = "bump", args = ["patch"] }]
+
+[tasks.upminor]
+description = "Raise the minor version: 0.1.0 -> 0.2.0"
+run = [{ task = "bump", args = ["minor"] }]
+
+[tasks.upmajor]
+description = "Raise the major version: 0.1.0 -> 1.0.0"
+run = [{ task = "bump", args = ["major"] }]
+
+[tasks.pubdev]
+description = "Publish the package to pub.dev and push the tag of the version"
+raw = true # dart pub publish asks for confirmation
+usage = '''
+flag "-n --dry-run" help="Only check the package"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+    echo "pubdev: ${1}" >&2
+    exit 1
+}
+
+if [[ "${usage_dry_run:-false}" == true ]]; then
+    exec dart pub publish --dry-run
+fi
+
+version="$(sed -n 's/^version: *//p' pubspec.yaml)"
+tag="v${version}"
+
+[[ -z "$(git status --porcelain)" ]] || fail "commit the changes first"
+grep -qxF -e "## ${version}" -e "## ${version} ##" CHANGELOG.md || fail "describe ${version} in CHANGELOG.md"
+git fetch --quiet --tags origin main
+[[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] ||
+    fail "HEAD must be the same as origin/main"
+if git rev-parse --quiet --verify "refs/tags/${tag}" >/dev/null; then
+    fail "tag ${tag} already exists"
+fi
+
+# The tag goes last: publishing can be cancelled or rejected.
+dart pub publish
+git tag "${tag}"
+git push origin "refs/tags/${tag}" ||
+    fail "${version} is published, but the tag is not pushed: git push origin ${tag}"
+'''

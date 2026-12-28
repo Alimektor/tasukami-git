@@ -1,0 +1,15 @@
+name: tasukami_git
+description: Synchronization of TODO.txt using Git for tasukami_core. Merges changes of tasks made on several devices.
+version: 0.1.0
+repository: https://github.com/Alimektor/tasukami-git
+
+environment:
+  sdk: ^3.9.2
+
+dependencies:
+  path: ^1.9.1
+  tasukami_core: ^0.1.2
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.6
