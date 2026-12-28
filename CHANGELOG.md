@@ -1,6 +1,6 @@
 # Changelog #
 
-## Unreleased ##
+## 0.1.1 ##
 
 - Create a repository for tasks and connect it to a remote one with `GitSetup`.
 
