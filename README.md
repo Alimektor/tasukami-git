@@ -9,11 +9,24 @@
 
 ## Usage ##
 
-Create a separate repository for tasks. Its branch must have an upstream:
+Tasks need a separate repository, and its branch must have an upstream. `GitSetup` creates it in the directory with tasks. Create an empty private repository on a server first:
 
-```bash
-git push --set-upstream origin HEAD
+```dart
+final setup = GitSetup(['TODO.txt', 'DONE.txt']);
+if (!await setup.isConfigured()) {
+  // Changes nothing. Show the result to the user.
+  final state = await setup.inspect('git@github.com:<user>/todo.git');
+  // If state.needsChoice, tasks are different here and there.
+  // If state.needsAuthor, Git needs a name and an email.
+  await setup.connect(
+    state,
+    source: TaskSource.remote,
+    author: (name: 'Me', email: 'me@example.com'),
+  );
+}
 ```
+
+Replaced files are kept as `TODO.txt.bak`. Then synchronize:
 
 ```dart
 import 'package:tasukami_core/tasukami_core_io.dart';

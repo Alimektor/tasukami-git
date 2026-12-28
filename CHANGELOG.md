@@ -1,5 +1,9 @@
 # Changelog #
 
+## Unreleased ##
+
+- Create a repository for tasks and connect it to a remote one with `GitSetup`.
+
 ## 0.1.0 ##
 
 First public release.
