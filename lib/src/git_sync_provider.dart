@@ -1,8 +1,8 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
 import 'package:tasukami_core/tasukami_core_io.dart';
+import 'package:tasukami_git/src/git.dart';
 import 'package:tasukami_git/src/merge_tasks.dart';
 
 /// Synchronizes files with tasks using the `git` program and its settings.
@@ -35,6 +35,8 @@ class GitSyncProvider implements SyncProvider {
     this.message = 'chore: Update tasks',
     this.timeout = const Duration(minutes: 1),
   }) : assert(paths.isNotEmpty);
+
+  late final Git _program = Git(timeout);
 
   @override
   String get id => 'git';
@@ -87,15 +89,7 @@ class GitSyncProvider implements SyncProvider {
   /// Returns the root of the repository and stores of files by their paths
   /// relative to it.
   Future<(String, Map<String, FileTaskStore>)> _open() async {
-    // A file can be a link to a repository.
-    Future<String?> resolve(String path) async {
-      if (await File(path).exists()) return File(path).resolveSymbolicLinks();
-      final parent = Directory(p.dirname(p.absolute(path)));
-      if (!await parent.exists()) return null;
-      return p.join(await parent.resolveSymbolicLinks(), p.basename(path));
-    }
-
-    final first = await resolve(paths.first);
+    final first = await resolveFile(paths.first);
     if (first == null) {
       throw SyncException('There is no directory ${p.dirname(paths.first)}');
     }
@@ -111,7 +105,7 @@ class GitSyncProvider implements SyncProvider {
 
     final files = <String, FileTaskStore>{};
     for (final path in paths) {
-      final file = await resolve(path);
+      final file = await resolveFile(path);
       if (file == null || !p.isWithin(root, file)) {
         throw SyncException('$path is not in the repository $root');
       }
@@ -209,7 +203,7 @@ class GitSyncProvider implements SyncProvider {
         '--stdin',
         '--path=$name',
       ], input: merged);
-      if (hash.exitCode != 0) throw _failure('hash-object', hash);
+      if (hash.exitCode != 0) throw Git.failure('hash-object', hash);
       changes.add((
         name: name,
         store: store,
@@ -219,7 +213,7 @@ class GitSyncProvider implements SyncProvider {
       ));
     }
 
-    final commit = await _withIndex((index) async {
+    final commit = await withIndex((index) async {
       await _git(root, ['read-tree', parent], index: index);
       await _stage(root, changes, index: index);
       final tree = (await _git(root, ['write-tree'], index: index)).trim();
@@ -232,7 +226,7 @@ class GitSyncProvider implements SyncProvider {
     // Other files must be ready for this commit before it is sent.
     if (commit != head) {
       final indexPath = await _git(root, ['rev-parse', '--git-path', 'index']);
-      await _withIndex((index) async {
+      await withIndex((index) async {
         final current = File(p.join(root, indexPath.trim()));
         if (await current.exists()) await current.copy(index);
         await _run(root, ['update-index', '-q', '--refresh'], index: index);
@@ -346,84 +340,19 @@ class GitSyncProvider implements SyncProvider {
     return names.isEmpty ? null : _git(root, ['show', '$commit:$name']);
   }
 
-  /// Calls [action] with a path to a temporary index.
-  static Future<T> _withIndex<T>(Future<T> Function(String path) action) async {
-    final directory = await Directory.systemTemp.createTemp('tasukami_git_');
-    try {
-      return await action(p.join(directory.path, 'index'));
-    } finally {
-      await directory.delete(recursive: true);
-    }
-  }
-
   Future<String> _git(
     String directory,
     List<String> arguments, {
     String? index,
-  }) async {
-    final result = await _run(directory, arguments, index: index);
-    if (result.exitCode != 0) throw _failure(arguments.first, result);
-    return result.output;
-  }
+  }) => _program.output(directory, arguments, index: index);
 
-  static SyncException _failure(String command, _Result result) {
-    final error = result.error.trim();
-    return SyncException(
-      'git $command failed: '
-      '${error.isEmpty ? result.output.trim() : error}',
-    );
-  }
-
-  Future<_Result> _run(
+  Future<GitResult> _run(
     String directory,
     List<String> arguments, {
     String? index,
     String input = '',
-  }) async {
-    final Process process;
-    try {
-      process = await Process.start(
-        'git',
-        ['-c', 'core.quotePath=false', ...arguments],
-        workingDirectory: directory,
-        // Do not wait for a password that can not be typed.
-        environment: {
-          'GIT_TERMINAL_PROMPT': '0',
-          'LC_ALL': 'C',
-          'GIT_INDEX_FILE': ?index,
-        },
-      );
-    } on ProcessException catch (error) {
-      throw SyncException('Can not run git', cause: error);
-    }
-    const decoder = Utf8Decoder(allowMalformed: true);
-    final output = process.stdout.transform(decoder).join();
-    final error = process.stderr.transform(decoder).join();
-    try {
-      process.stdin.add(utf8.encode(input));
-      await process.stdin.close();
-    } on IOException {
-      // The program ended without reading, see its exit code.
-    }
-    var isTimeout = false;
-    final exitCode = await process.exitCode.timeout(
-      timeout,
-      onTimeout: () {
-        isTimeout = true;
-        process.kill();
-        return -1;
-      },
-    );
-    if (isTimeout) {
-      throw SyncException(
-        'git ${arguments.first} did not finish in ${timeout.inSeconds} s',
-      );
-    }
-    return (exitCode: exitCode, output: await output, error: await error);
-  }
+  }) => _program.run(directory, arguments, index: index, input: input);
 }
-
-typedef _Result = ({int exitCode, String output, String error});
 
 /// A file to write: the text that was read, the merged one and its hash in Git.
 typedef _Change = ({
