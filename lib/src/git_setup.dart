@@ -3,10 +3,9 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:tasukami_core/tasukami_core_io.dart';
 import 'package:tasukami_git/src/git.dart';
+import 'package:tasukami_git/src/git_backend.dart';
 import 'package:tasukami_git/src/merge_tasks.dart';
-
-/// The author of commits.
-typedef GitAuthor = ({String name, String email});
+import 'package:tasukami_git/src/program_backend.dart';
 
 /// Which tasks to use if they are both in local files and in the repository.
 enum TaskSource {
@@ -73,8 +72,6 @@ class GitSetupState {
 ///
 /// It asks nothing: an application shows [GitSetupState] to the user first.
 class GitSetup {
-  static const String _remote = 'origin';
-
   /// The same paths as in `GitSyncProvider`.
   final List<String> paths;
 
@@ -86,28 +83,28 @@ class GitSetup {
   /// The message of the first commit.
   final String message;
 
-  final Git _program;
+  final GitBackend _git;
 
+  /// [timeout] and [environment] are for the `git` program. They are not used
+  /// with another [backend].
   GitSetup(
     this.paths, {
     this.ignored = const [],
     this.message = 'chore: Add tasks',
     Duration timeout = const Duration(minutes: 5),
     Map<String, String> environment = const {},
+    GitBackend? backend,
   }) : assert(paths.isNotEmpty),
-       _program = Git(timeout, environment: environment);
+       _git =
+           backend ??
+           ProgramBackend(timeout: timeout, environment: environment);
 
   /// Whether files are in a repository with an upstream branch.
   Future<bool> isConfigured() async {
     final file = await resolveFile(paths.first);
     if (file == null) return false;
-    final result = await _program.run(p.dirname(file), [
-      'rev-parse',
-      '--verify',
-      '--quiet',
-      '@{upstream}^{commit}',
-    ]);
-    return result.exitCode == 0;
+    final root = await _git.rootOf(p.dirname(file));
+    return root != null && await _git.upstreamOf(root) != null;
   }
 
   /// Returns the address of the remote repository if it is already set.
@@ -141,19 +138,11 @@ class GitSetup {
     }
     var received = const <String, String>{};
     if (commit != null) {
-      received = await withTemporaryDirectory((path) async {
-        await _program.output(path, ['init', '--quiet', '--bare']);
-        await _program.output(path, [
-          'fetch',
-          '--quiet',
-          '--depth=1',
-          url,
-          'refs/heads/$branch',
-        ]);
-        await _checkOtherFiles(path, 'FETCH_HEAD', local);
+      received = await _git.withRemote(url, branch, (root, commit) async {
+        await _checkOtherFiles(root, commit, local);
         return {
           for (final name in local.files.keys)
-            name: ?await _show(path, 'FETCH_HEAD', name),
+            name: ?await _git.read(root, commit, name),
         };
       });
     }
@@ -176,7 +165,7 @@ class GitSetup {
       branch: local.hasCommits ? local.branch : branch,
       hasRepository: local.hasRepository,
       hasCommits: local.hasCommits,
-      needsAuthor: !await _hasAuthor(local.directory),
+      needsAuthor: !await _git.hasAuthor(local.directory),
       files: List.unmodifiable(files),
       remoteCommit: commit,
     );
@@ -207,84 +196,33 @@ class GitSetup {
 
     var isConnected = false;
     try {
-      if (!local.hasRepository) {
-        await _program.output(directory, [
-          'init',
-          '--quiet',
-          '--initial-branch=${state.branch}',
-        ]);
-      }
-      if (author != null) {
-        await _program.output(directory, ['config', 'user.name', author.name]);
-        await _program.output(directory, [
-          'config',
-          'user.email',
-          author.email,
-        ]);
-      }
-      if (local.address == null) {
-        await _program.output(directory, [
-          'remote',
-          'add',
-          _remote,
-          state.address,
-        ]);
-      }
+      if (!local.hasRepository) await _git.create(directory, state.branch);
+      if (author != null) await _git.setAuthor(directory, author);
+      if (local.address == null) await _git.addRemote(directory, state.address);
       await _ignore(directory);
       if (local.hasCommits) {
-        await _program.output(directory, [
-          'push',
-          '--quiet',
-          '--set-upstream',
-          _remote,
-          'HEAD:refs/heads/${state.branch}',
-        ]);
+        final head = await _git.headOf(directory);
+        await _git.push(directory, head!, branch: state.branch);
+        await _git.setUpstream(directory, state.branch);
         isConnected = true;
         return const [];
       }
 
-      await _program.output(directory, ['fetch', '--quiet', _remote]);
-      final tracking = 'refs/remotes/$_remote/${state.branch}';
-      if (await _commitOf(directory, tracking) != state._remoteCommit) {
+      await _git.fetch(directory);
+      final received = await _git.receivedCommit(directory, state.branch);
+      if (received != state._remoteCommit) {
         throw SyncException('${state.address} has been changed. Try again');
       }
-      if (state._remoteCommit case final commit?) {
-        await _checkOtherFiles(directory, commit, local);
-      }
+      if (received != null) await _checkOtherFiles(directory, received, local);
       final (commit, changes) = await _commit(local, state, source);
-      if (commit != state._remoteCommit) {
-        await _program.output(directory, [
-          'push',
-          '--quiet',
-          _remote,
-          '$commit:refs/heads/${state.branch}',
-        ]);
+      if (commit != received) {
+        await _git.push(directory, commit, branch: state.branch);
       }
 
       final backups = await _write(directory, changes);
-      final head = 'refs/heads/${state.branch}';
-      await _program.output(directory, ['read-tree', commit]);
-      await _program.output(directory, ['update-ref', head, commit]);
-      await _program.output(directory, ['symbolic-ref', 'HEAD', head]);
-      await _program.output(directory, [
-        'branch',
-        '--quiet',
-        '--set-upstream-to=$_remote/${state.branch}',
-      ]);
+      await _git.start(directory, state.branch, commit);
+      await _git.setUpstream(directory, state.branch);
       isConnected = true;
-
-      // Only missing files are created, and existing ones are not replaced.
-      final missing = await _program.output(directory, [
-        'ls-files',
-        '--deleted',
-        '-z',
-      ]);
-      await _program.output(directory, [
-        'checkout-index',
-        '-z',
-        '--stdin',
-      ], input: missing);
-      await _program.run(directory, ['update-index', '-q', '--refresh']);
       return backups;
     } finally {
       if (!isConnected) await _undo(local);
@@ -297,7 +235,7 @@ class GitSetup {
       final git = Directory(p.join(local.directory, '.git'));
       if (await git.exists()) await git.delete(recursive: true);
     } else if (local.address == null) {
-      await _program.run(local.directory, ['remote', 'remove', _remote]);
+      await _git.removeRemote(local.directory);
     }
   }
 
@@ -317,11 +255,8 @@ class GitSetup {
           FileTaskStore.fromPath(file);
     }
 
-    final result = await _program.run(directory, [
-      'rev-parse',
-      '--show-toplevel',
-    ]);
-    if (result.exitCode != 0) {
+    final root = await _git.rootOf(directory);
+    if (root == null) {
       return (
         directory: directory,
         files: files,
@@ -331,71 +266,33 @@ class GitSetup {
         address: null,
       );
     }
-    final root = await Directory(result.output.trim()).resolveSymbolicLinks();
     if (!p.equals(root, directory)) {
       throw SyncException(
         '$directory is inside another repository, $root. '
         'Move tasks to a separate directory',
       );
     }
-    final hasCommits = await _commitOf(directory, 'HEAD') != null;
-    final branch = await _program.run(directory, [
-      'symbolic-ref',
-      '--quiet',
-      '--short',
-      'HEAD',
-    ]);
-    if (branch.exitCode != 0) {
+    final hasCommits = await _git.headOf(directory) != null;
+    final branch = await _git.branchOf(directory);
+    if (branch == null) {
       throw SyncException('There is no current branch in $directory');
     }
-    if (!hasCommits &&
-        (await _program.output(directory, ['ls-files'])).isNotEmpty) {
+    if (!hasCommits && !await _git.isIndexEmpty(directory)) {
       throw SyncException('Commit or unstage files in $directory first');
     }
-    final address = await _program.run(directory, [
-      'config',
-      '--get',
-      'remote.$_remote.url',
-    ]);
     return (
       directory: directory,
       files: files,
       hasRepository: true,
       hasCommits: hasCommits,
-      branch: branch.output.trim(),
-      address: address.exitCode == 0 ? address.output.trim() : null,
+      branch: branch,
+      address: await _git.addressOf(directory),
     );
-  }
-
-  Future<bool> _hasAuthor(String directory) async {
-    final result = await _program.run(directory, [
-      'var',
-      'GIT_COMMITTER_IDENT',
-    ]);
-    return result.exitCode == 0;
   }
 
   /// Returns the main branch of the remote repository and its last commit.
   Future<(String, String?)> _findBranch(String directory, String url) async {
-    final output = await _program.output(directory, [
-      'ls-remote',
-      '--symref',
-      url,
-      'HEAD',
-      'refs/heads/*',
-    ]);
-    const prefix = 'refs/heads/';
-    String? main;
-    final branches = <String, String>{};
-    for (final line in output.split('\n')) {
-      final [value, ...rest] = line.split('\t');
-      if (rest.isEmpty) continue;
-      if (value.startsWith('ref: $prefix') && rest.first == 'HEAD') {
-        main = value.substring('ref: $prefix'.length);
-      } else if (rest.first.startsWith(prefix)) {
-        branches[rest.first.substring(prefix.length)] = value;
-      }
-    }
+    final (:main, commits: branches) = await _git.branchesOf(directory, url);
     if (branches.isEmpty) return (main ?? 'main', null);
     for (final name in [?main, 'main', 'master']) {
       if (branches[name] case final commit?) return (name, commit);
@@ -414,15 +311,7 @@ class GitSetup {
     String commit,
     _Local local,
   ) async {
-    final output = await _program.output(repository, [
-      'ls-tree',
-      '-r',
-      '--name-only',
-      '--full-tree',
-      '-z',
-      commit,
-    ]);
-    final names = output.split('\x00').where((name) => name.isNotEmpty);
+    final names = await _git.filesOf(repository, commit);
     final own = {for (final name in local.files.keys) name.toLowerCase(): name};
     final existing = <String>[];
     for (final name in names) {
@@ -460,7 +349,7 @@ class GitSetup {
       final current = await store.read();
       final received = parent == null
           ? null
-          : await _show(directory, parent, name);
+          : await _git.read(directory, parent, name);
       final String next;
       if (received == null) {
         // A new list can be empty, but the repository must have a commit.
@@ -481,43 +370,12 @@ class GitSetup {
       changes.add((name: name, store: store, previous: current, next: next));
     }
 
-    final commit = await withIndex((index) async {
-      if (parent != null) {
-        await _program.output(directory, ['read-tree', parent], index: index);
-      }
-      for (final change in changes) {
-        final hash = await _program.output(directory, [
-          'hash-object',
-          '-w',
-          '--stdin',
-          '--path=${change.name}',
-        ], input: change.next);
-        await _program.output(directory, [
-          'update-index',
-          '--add',
-          '--cacheinfo',
-          '100644,${hash.trim()},${change.name}',
-        ], index: index);
-      }
-      final tree = await _program.output(directory, [
-        'write-tree',
-      ], index: index);
-      if (parent != null) {
-        final old = await _program.output(directory, [
-          'rev-parse',
-          '$parent^{tree}',
-        ]);
-        if (old == tree) return parent;
-      }
-      final commit = await _program.output(directory, [
-        'commit-tree',
-        tree.trim(),
-        if (parent != null) ...['-p', parent],
-        '-m',
-        message,
-      ]);
-      return commit.trim();
-    });
+    final commit = await _git.createCommit(
+      directory,
+      parent: parent,
+      files: {for (final change in changes) change.name: change.next},
+      message: message,
+    );
     return (commit, changes);
   }
 
@@ -554,12 +412,7 @@ class GitSetup {
 
   /// Uses a local list, so it is not sent to other devices.
   Future<void> _ignore(String directory) async {
-    final path = await _program.output(directory, [
-      'rev-parse',
-      '--git-path',
-      'info/exclude',
-    ]);
-    final file = File(p.join(directory, path.trim()));
+    final file = File(await _git.excludePathOf(directory));
     await file.parent.create(recursive: true);
     final text = await file.exists() ? await file.readAsString() : '';
     final lines = text.split('\n').map((line) => line.trim()).toSet();
@@ -573,30 +426,6 @@ class GitSetup {
     if (added.isEmpty) return;
     final separator = text.isEmpty || text.endsWith('\n') ? '' : '\n';
     await file.writeAsString('$text$separator${added.join('\n')}\n');
-  }
-
-  Future<String?> _commitOf(String directory, String name) async {
-    final result = await _program.run(directory, [
-      'rev-parse',
-      '--verify',
-      '--quiet',
-      '$name^{commit}',
-    ]);
-    return result.exitCode == 0 ? result.output.trim() : null;
-  }
-
-  Future<String?> _show(String directory, String commit, String name) async {
-    final names = await _program.output(directory, [
-      'ls-tree',
-      '--name-only',
-      '--full-tree',
-      '-z',
-      commit,
-      '--',
-      name,
-    ]);
-    if (names.isEmpty) return null;
-    return _program.output(directory, ['show', '$commit:$name']);
   }
 
   static int _count(String text) =>

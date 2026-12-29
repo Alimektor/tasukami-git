@@ -3,6 +3,7 @@
 ## Unreleased ##
 
 - Require Dart 3.14.
+- Use Git without the `git` program, for example on Android: implement `GitBackend` with a library and pass it to `GitSyncProvider` and `GitSetup`.
 
 ## 0.1.1 ##
 

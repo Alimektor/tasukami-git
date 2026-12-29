@@ -1,11 +1,12 @@
-import 'dart:io';
-
 import 'package:path/path.dart' as p;
 import 'package:tasukami_core/tasukami_core_io.dart';
 import 'package:tasukami_git/src/git.dart';
+import 'package:tasukami_git/src/git_backend.dart';
 import 'package:tasukami_git/src/merge_tasks.dart';
+import 'package:tasukami_git/src/program_backend.dart';
 
-/// Synchronizes files with tasks using the `git` program and its settings.
+/// Synchronizes files with tasks using Git: the `git` program with its settings
+/// or another [GitBackend].
 ///
 /// The repository must already exist, and its current branch must have an
 /// upstream. It is better to have a separate repository for tasks.
@@ -27,16 +28,17 @@ class GitSyncProvider implements SyncProvider {
   /// The message of new commits.
   final String message;
 
-  /// How long one `git` command can work, because changes of tasks wait.
-  final Duration timeout;
+  final GitBackend _git;
 
+  /// [timeout] is for one `git` command, because changes of tasks wait. It is
+  /// not used with another [backend].
   GitSyncProvider(
     this.paths, {
     this.message = 'chore: Update tasks',
-    this.timeout = const Duration(minutes: 1),
-  }) : assert(paths.isNotEmpty);
-
-  late final Git _program = Git(timeout);
+    Duration timeout = const Duration(minutes: 1),
+    GitBackend? backend,
+  }) : assert(paths.isNotEmpty),
+       _git = backend ?? ProgramBackend(timeout: timeout);
 
   @override
   String get id => 'git';
@@ -44,15 +46,15 @@ class GitSyncProvider implements SyncProvider {
   @override
   Future<SyncStatus> status() async {
     final (root, files) = await _open();
-    if (await _conflict(root) case final conflict?) return conflict;
-    final changes = await _git(root, [
-      'status',
-      '--porcelain',
-      '--',
-      ...files.keys,
-    ]);
-    final (ahead, behind) = await _compare(root, await _upstreamOf(root));
-    return changes.isEmpty && ahead + behind == 0
+    final conflicts = await _git.conflictsOf(root);
+    if (conflicts.isNotEmpty) return SyncStatus.conflict(conflicts);
+    final hasChanges = await _git.hasChanges(root, files.keys);
+    final (ahead, behind) = await _git.compare(
+      root,
+      await _headOf(root),
+      await _upstreamOf(root),
+    );
+    return !hasChanges && ahead + behind == 0
         ? const SyncStatus.synced()
         : const SyncStatus.pending();
   }
@@ -60,21 +62,22 @@ class GitSyncProvider implements SyncProvider {
   @override
   Future<SyncStatus> sync() async {
     final (root, files) = await _open();
-    if (await _conflict(root) case final conflict?) return conflict;
+    final conflicts = await _git.conflictsOf(root);
+    if (conflicts.isNotEmpty) return SyncStatus.conflict(conflicts);
 
     await _upstreamOf(root); // Fails without the network if there is none.
-    await _git(root, ['fetch', '--quiet']);
+    await _git.fetch(root);
     for (var attempt = 1; attempt <= _maxAttempts; attempt++) {
-      final head = (await _git(root, ['rev-parse', 'HEAD'])).trim();
+      final head = await _headOf(root);
       final upstream = await _upstreamOf(root);
       final plan = await _merge(root, files, head: head, upstream: upstream);
 
       if (plan.commit != upstream) {
         try {
-          await _push(root, plan.commit);
+          await _git.push(root, plan.commit);
         } on SyncException {
           // Another device could push at the same time.
-          await _git(root, ['fetch', '--quiet']);
+          await _git.fetch(root);
           if (await _upstreamOf(root) == upstream) rethrow;
           continue;
         }
@@ -94,14 +97,10 @@ class GitSyncProvider implements SyncProvider {
       throw SyncException('There is no directory ${p.dirname(paths.first)}');
     }
     final directory = p.dirname(first);
-    final result = await _run(directory, ['rev-parse', '--show-toplevel']);
-    if (result.exitCode != 0) {
-      throw SyncException(
-        '$directory is not in a Git repository',
-        cause: result.error.trim(),
-      );
+    final root = await _git.rootOf(directory);
+    if (root == null) {
+      throw SyncException('$directory is not in a Git repository');
     }
-    final root = await Directory(result.output.trim()).resolveSymbolicLinks();
 
     final files = <String, FileTaskStore>{};
     for (final path in paths) {
@@ -115,54 +114,16 @@ class GitSyncProvider implements SyncProvider {
     return (root, files);
   }
 
-  /// Returns a conflict if the user has not finished a merge or a rebase.
-  Future<SyncStatus?> _conflict(String root) async {
-    final unmerged = _names(
-      await _git(root, ['diff', '--name-only', '--diff-filter=U', '-z']),
-    );
-    if (unmerged.isNotEmpty) return SyncStatus.conflict(unmerged);
-    for (final name in ['MERGE_HEAD', 'rebase-merge', 'rebase-apply']) {
-      final path = (await _git(root, ['rev-parse', '--git-path', name])).trim();
-      if (await FileSystemEntity.type(p.join(root, path)) !=
-          FileSystemEntityType.notFound) {
-        throw SyncException('Finish the merge or the rebase in $root first');
-      }
-    }
-    return null;
-  }
+  Future<String> _headOf(String root) async =>
+      await _git.headOf(root) ??
+      (throw SyncException('There are no commits in $root'));
 
-  static List<String> _names(String output) => [
-    for (final name in output.split('\x00'))
-      if (name.isNotEmpty) name,
-  ];
-
-  Future<String> _upstreamOf(String root) async {
-    final result = await _run(root, [
-      'rev-parse',
-      '--verify',
-      '--quiet',
-      '@{upstream}^{commit}',
-    ]);
-    if (result.exitCode != 0) {
-      throw SyncException(
+  Future<String> _upstreamOf(String root) async =>
+      await _git.upstreamOf(root) ??
+      (throw SyncException(
         'The current branch of $root has no upstream. '
         'Run "git push --set-upstream origin HEAD" there',
-      );
-    }
-    return result.output.trim();
-  }
-
-  /// Returns numbers of commits that are not sent and not received.
-  Future<(int, int)> _compare(String root, String upstream) async {
-    final output = await _git(root, [
-      'rev-list',
-      '--left-right',
-      '--count',
-      'HEAD...$upstream',
-    ]);
-    final counts = output.trim().split(RegExp(r'\s+'));
-    return (int.parse(counts[0]), int.parse(counts[1]));
-  }
+      ));
 
   /// Merges tasks in memory and creates a commit. Local files, the index and
   /// the branch stay the same.
@@ -172,23 +133,21 @@ class GitSyncProvider implements SyncProvider {
     required String head,
     required String upstream,
   }) async {
-    final (ahead, behind) = await _compare(root, upstream);
+    final (ahead, behind) = await _git.compare(root, head, upstream);
     // Local commits are kept, unless there are received ones.
     final parent = behind == 0 ? head : upstream;
     var base = head;
     if (ahead > 0 && behind > 0) {
-      final result = await _run(root, ['merge-base', head, upstream]);
-      if (result.exitCode != 0) {
-        throw SyncException('Branches in $root have no common commits');
-      }
-      base = result.output.trim();
+      base =
+          await _git.mergeBaseOf(root, head, upstream) ??
+          (throw SyncException('Branches in $root have no common commits'));
       await _checkLocalCommits(root, files, base: base, head: head);
     }
 
     final changes = <_Change>[];
     for (final MapEntry(key: name, value: store) in files.entries) {
-      final before = await _show(root, base, name);
-      final received = await _show(root, parent, name);
+      final before = await _git.read(root, base, name);
+      final received = await _git.read(root, parent, name);
       final current = await store.read();
       if (current == null && received == null) continue;
       // A missing file is not a request to remove all tasks from others.
@@ -197,49 +156,23 @@ class GitSyncProvider implements SyncProvider {
         ours: current ?? before ?? '',
         theirs: received ?? before ?? '',
       );
-      final hash = await _run(root, [
-        'hash-object',
-        '-w',
-        '--stdin',
-        '--path=$name',
-      ], input: merged);
-      if (hash.exitCode != 0) throw Git.failure('hash-object', hash);
-      changes.add((
-        name: name,
-        store: store,
-        previous: current,
-        next: merged,
-        hash: hash.output.trim(),
-      ));
+      changes.add((name: name, store: store, previous: current, next: merged));
     }
 
-    final commit = await withIndex((index) async {
-      await _git(root, ['read-tree', parent], index: index);
-      await _stage(root, changes, index: index);
-      final tree = (await _git(root, ['write-tree'], index: index)).trim();
-      final parentTree = await _git(root, ['rev-parse', '$parent^{tree}']);
-      if (tree == parentTree.trim()) return parent;
-      final arguments = ['commit-tree', tree, '-p', parent, '-m', message];
-      return (await _git(root, arguments)).trim();
-    });
-
+    final commit = await _git.createCommit(
+      root,
+      parent: parent,
+      files: {for (final change in changes) change.name: change.next},
+      message: message,
+    );
     // Other files must be ready for this commit before it is sent.
     if (commit != head) {
-      final indexPath = await _git(root, ['rev-parse', '--git-path', 'index']);
-      await withIndex((index) async {
-        final current = File(p.join(root, indexPath.trim()));
-        if (await current.exists()) await current.copy(index);
-        await _run(root, ['update-index', '-q', '--refresh'], index: index);
-        await _stage(root, changes, index: index);
-        final arguments = ['read-tree', '-n', '-m', '-u', head, commit];
-        final result = await _run(root, arguments, index: index);
-        if (result.exitCode != 0) {
-          throw SyncException(
-            'Commit or remove changes of other files in $root first',
-            cause: result.error.trim(),
-          );
-        }
-      });
+      await _git.checkUpdate(
+        root,
+        from: head,
+        to: commit,
+        names: _namesOf(changes),
+      );
     }
     return (commit: commit, changes: changes);
   }
@@ -251,15 +184,11 @@ class GitSyncProvider implements SyncProvider {
     required String base,
     required String head,
   }) async {
-    final output = await _git(root, [
-      'log',
-      '--format=',
-      '--name-only',
-      '-m',
-      '-z',
-      '$base..$head',
-    ]);
-    final others = _names(output).toSet()..removeAll(files.keys);
+    final others = (await _git.changedFiles(
+      root,
+      base,
+      head,
+    )).difference(files.keys.toSet());
     if (others.isNotEmpty) {
       throw SyncException(
         'Local commits in $root change other files (${others.join(', ')}). '
@@ -279,88 +208,28 @@ class GitSyncProvider implements SyncProvider {
         return false;
       }
     }
-    if (plan.commit == head) return true;
-    await _run(root, ['update-index', '-q', '--refresh']);
-    await _stage(root, plan.changes);
-    await _git(root, ['read-tree', '-m', '-u', head, plan.commit]);
-    await _git(root, [
-      'update-ref',
-      '-m',
-      'tasukami: synchronize',
-      'HEAD',
-      plan.commit,
-      head,
-    ]);
-    await _run(root, ['update-index', '-q', '--refresh']);
+    if (plan.commit != head) {
+      await _git.update(
+        root,
+        from: head,
+        to: plan.commit,
+        names: _namesOf(plan.changes),
+      );
+    }
     return true;
   }
 
-  Future<void> _stage(
-    String root,
-    List<_Change> changes, {
-    String? index,
-  }) async {
-    for (final change in changes) {
-      await _git(root, [
-        'update-index',
-        '--add',
-        '--cacheinfo',
-        '100644,${change.hash},${change.name}',
-      ], index: index);
-    }
-  }
-
-  // Does not depend on "push.default", because the names can be different.
-  Future<void> _push(String root, String commit) async {
-    final branch = (await _git(root, ['symbolic-ref', 'HEAD'])).trim();
-    final upstream = (await _git(root, [
-      'for-each-ref',
-      '--format=%(upstream:remotename) %(upstream:remoteref)',
-      branch,
-    ])).trim().split(' ');
-    await _git(root, [
-      'push',
-      '--quiet',
-      upstream[0],
-      '$commit:${upstream[1]}',
-    ]);
-  }
-
-  /// Returns the text of a file in [commit], or `null` if there is no file.
-  Future<String?> _show(String root, String commit, String name) async {
-    final names = await _git(root, [
-      'ls-tree',
-      '--name-only',
-      '--full-tree',
-      '-z',
-      commit,
-      '--',
-      name,
-    ]);
-    return names.isEmpty ? null : _git(root, ['show', '$commit:$name']);
-  }
-
-  Future<String> _git(
-    String directory,
-    List<String> arguments, {
-    String? index,
-  }) => _program.output(directory, arguments, index: index);
-
-  Future<GitResult> _run(
-    String directory,
-    List<String> arguments, {
-    String? index,
-    String input = '',
-  }) => _program.run(directory, arguments, index: index, input: input);
+  static Set<String> _namesOf(List<_Change> changes) => {
+    for (final change in changes) change.name,
+  };
 }
 
-/// A file to write: the text that was read, the merged one and its hash in Git.
+/// A file to write: the text that was read and the merged one.
 typedef _Change = ({
   String name,
   FileTaskStore store,
   String? previous,
   String next,
-  String hash,
 });
 
 typedef _Plan = ({String commit, List<_Change> changes});

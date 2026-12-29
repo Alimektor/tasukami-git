@@ -5,7 +5,7 @@
 - Tasks are merged one by one, so there are no conflict markers in `TODO.txt`, even if tasks were added on several devices.
 - The history is linear: local changes are one commit after the received ones.
 - The commit is sent before local files are changed, so nothing is lost if the application is killed.
-- The `git` program is used with your settings and SSH keys.
+- The `git` program is used with your settings and SSH keys, or [another implementation](#without-the-git-program).
 
 ## Usage ##
 
@@ -40,6 +40,15 @@ Future<void> main() async {
 ```
 
 If synchronization is impossible, a `SyncException` is thrown. Changes of tasks stay in the files and are sent next time.
+
+## Without the git program ##
+
+There is no `git` program on Android and iOS. Implement `GitBackend` with a library, such as `git2dart`, and pass it to both classes. Merging and the order of operations stay the same:
+
+```dart
+GitSyncProvider(paths, backend: MyBackend());
+GitSetup(paths, backend: MyBackend());
+```
 
 ## Merging ##
 
