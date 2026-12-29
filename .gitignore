@@ -4,3 +4,6 @@ pubspec.lock
 
 build
 pubspec_overrides.yaml
+
+# Instructions for AI agents on this computer
+/AGENTS.md
