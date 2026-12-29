@@ -59,8 +59,8 @@ class GitSetupState {
     required this.hasCommits,
     required this.needsAuthor,
     required this.files,
-    required String? remoteCommit,
-  }) : _remoteCommit = remoteCommit;
+    required this._remoteCommit,
+  });
 
   bool get isRemoteEmpty => _remoteCommit == null;
 
