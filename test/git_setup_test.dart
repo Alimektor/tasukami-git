@@ -244,4 +244,52 @@ void main() {
     expect(names(), ['TODO.txt', 'config.toml']);
     expect(get('TODO.txt'), 'Mine\n');
   }, testOn: '!windows');
+
+  group('shared settings', () {
+    GitSetup setup() => GitSetup(
+      paths,
+      settings: file('tasukami.toml').path,
+      ignored: [file('config.toml').path],
+      message: 'Start',
+      environment: {'GIT_CONFIG_GLOBAL': file('gitconfig', '').path},
+    );
+    const author = (name: 'Me', email: 'me@example.com');
+
+    test('are merged, and the repository is more important', () async {
+      send({
+        'TODO.txt': 'One\n',
+        'tasukami.toml': "[filters]\nA = 'theirs'\nB = 'b'\n",
+      });
+      file('TODO.txt').writeAsStringSync('One\n');
+      file('tasukami.toml')
+          .writeAsStringSync("[filters]\nA = 'ours'\nC = 'c'\n");
+      final state = await setup().inspect(remote);
+      expect(state.hasSettings, isTrue);
+      expect(
+        state.files.map((file) => file.name),
+        isNot(contains('tasukami.toml')),
+      );
+      expect(state.needsChoice, isFalse);
+      final backups = await setup().connect(state, author: author);
+      expect(backups, ['tasukami.toml.bak']);
+      const merged = "[filters]\nA = 'theirs'\nB = 'b'\nC = 'c'\n";
+      expect(get('tasukami.toml'), merged);
+      expect(git('remote.git', ['show', 'main:tasukami.toml']), merged.trim());
+      expect(git('tasks', ['status', '--porcelain']), isEmpty);
+    });
+
+    test('are not created, and are not sent with a mistake', () async {
+      file('TODO.txt').writeAsStringSync('One\n');
+      expect((await setup().inspect(remote)).hasSettings, isFalse);
+      file('tasukami.toml').writeAsStringSync('[filters\n');
+      final state = await setup().inspect(remote);
+      expect(state.hasSettings, isTrue);
+      await setup().connect(state, author: author);
+      expect(get('tasukami.toml'), '[filters\n');
+      expect(
+        git('remote.git', ['ls-tree', '--name-only', 'main']).split('\n'),
+        isNot(contains('tasukami.toml')),
+      );
+    });
+  });
 }

@@ -39,6 +39,8 @@ Future<void> main() async {
 }
 ```
 
+To synchronize [settings for all devices](https://pub.dev/packages/tasukami_core), pass the path to them to both classes: `settings: config.sharedFileFor('TODO.txt')`. They are merged by keys. With a mistake, they are not sent, but tasks are.
+
 If synchronization is impossible, a `SyncException` is thrown. Changes of tasks stay in the files and are sent next time.
 
 ## Without the git program ##

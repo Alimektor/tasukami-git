@@ -276,4 +276,93 @@ void main() {
     git('laptop', ['branch', '--unset-upstream']);
     await expectLater(provider('laptop').status(), throwsSync('no upstream'));
   });
+
+  group('shared settings', () {
+    File settings(String device) => file(device, 'tasukami.toml');
+    GitSyncProvider provider(String device) => GitSyncProvider([
+      file(device).path,
+      file(device, 'DONE.txt').path,
+    ], settings: settings(device).path);
+    Future<void> sync(String device) async => expect(
+      (await provider(device).sync()).state,
+      SyncState.synced,
+      reason: device,
+    );
+    String sent() => git('remote.git', ['show', 'main:tasukami.toml']);
+
+    test('are merged by keys', () async {
+      await sync('laptop');
+      expect(settings('laptop').existsSync(), isFalse);
+
+      settings('laptop').writeAsStringSync("[filters]\nNow = 'today'\n");
+      expect((await provider('laptop').status()).state, SyncState.pending);
+      await sync('laptop');
+      await sync('phone');
+      expect(
+        settings('phone').readAsStringSync(),
+        "[filters]\nNow = 'today'\n",
+      );
+
+      settings('laptop')
+          .writeAsStringSync("[filters]\nNow = 'today'\nWork = '@work'\n");
+      settings('phone').writeAsStringSync("[filters]\nNow = 'overdue'\n");
+      file('phone').writeAsStringSync('One\nTwo\nPhone\n');
+      await sync('laptop');
+      await sync('phone');
+      await sync('laptop');
+      for (final device in ['laptop', 'phone']) {
+        expect(
+          settings(device).readAsStringSync(),
+          "[filters]\nNow = 'overdue'\nWork = '@work'\n",
+        );
+        expect(file(device).readAsStringSync(), 'One\nTwo\nPhone\n');
+        expect((await provider(device).status()).state, SyncState.synced);
+      }
+    });
+
+    test('with a mistake are not sent, but tasks are', () async {
+      const broken = "[filters]\nNow = 'today\n";
+      settings('laptop').writeAsStringSync(broken);
+      file('laptop').writeAsStringSync('One\nTwo\nLaptop\n');
+      await sync('laptop');
+      expect(settings('laptop').readAsStringSync(), broken);
+      expect(git('remote.git', ['ls-tree', '--name-only', 'main']), 'TODO.txt');
+      await sync('phone');
+      expect(file('phone').readAsStringSync(), 'One\nTwo\nLaptop\n');
+
+      // Others can create the same file.
+      settings('phone').writeAsStringSync("[filters]\nWork = '@work'\n");
+      await sync('phone');
+      await sync('laptop');
+      expect(sent(), "[filters]\nWork = '@work'");
+      expect(
+        settings('laptop').readAsStringSync(),
+        "${broken}Work = '@work'\n",
+      );
+      final head = git('remote.git', ['rev-parse', 'main']);
+      await sync('laptop');
+      expect(git('remote.git', ['rev-parse', 'main']), head);
+
+      settings('laptop')
+          .writeAsStringSync("[filters]\nNow = 'today'\nWork = '@work'\n");
+      await sync('laptop');
+      await sync('phone');
+      expect(
+        settings('phone').readAsStringSync(),
+        "[filters]\nNow = 'today'\nWork = '@work'\n",
+      );
+    });
+
+    test('work with a version that does not know them', () async {
+      settings('laptop').writeAsStringSync("[filters]\nNow = 'today'\n");
+      await sync('laptop');
+      file('phone').writeAsStringSync('One\nPhone\n');
+      final old = GitSyncProvider([file('phone').path]);
+      expect((await old.sync()).state, SyncState.synced);
+      expect(settings('phone').readAsStringSync(), contains('today'));
+      await sync('laptop');
+      expect(file('laptop').readAsStringSync(), 'One\nPhone\n');
+      expect(sent(), contains('today'));
+    });
+  });
 }

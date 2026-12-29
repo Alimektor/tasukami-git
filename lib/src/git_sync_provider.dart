@@ -16,6 +16,9 @@ import 'package:tasukami_git/src/program_backend.dart';
 /// history is linear. It is sent before local files are changed, so nothing is
 /// lost if the application is killed at any moment.
 ///
+/// Shared [settings] are merged by keys with [mergeSettings]. If they have a
+/// mistake, they are not sent, but tasks are.
+///
 /// Only the given files are committed. If others prevent synchronization, it
 /// fails and nothing is changed.
 class GitSyncProvider implements SyncProvider {
@@ -24,6 +27,10 @@ class GitSyncProvider implements SyncProvider {
   /// Paths to files with tasks, usually TODO.txt and DONE.txt. The first one
   /// selects the repository. Missing files are created if they are received.
   final List<String> paths;
+
+  /// The path to a file with settings for all devices, see
+  /// [TasukamiConfig.sharedFile]. It can be missing.
+  final String? settings;
 
   /// The message of new commits.
   final String message;
@@ -34,6 +41,7 @@ class GitSyncProvider implements SyncProvider {
   /// not used with another [backend].
   GitSyncProvider(
     this.paths, {
+    this.settings,
     this.message = 'chore(tasukami): Sync update',
     Duration timeout = const Duration(minutes: 1),
     GitBackend? backend,
@@ -103,7 +111,7 @@ class GitSyncProvider implements SyncProvider {
     }
 
     final files = <String, FileTaskStore>{};
-    for (final path in paths) {
+    for (final path in [...paths, ?settings]) {
       final file = await resolveFile(path);
       if (file == null || !p.isWithin(root, file)) {
         throw SyncException('$path is not in the repository $root');
@@ -125,6 +133,14 @@ class GitSyncProvider implements SyncProvider {
         'Run "git push --set-upstream origin HEAD" there',
       ));
 
+  Future<String?> _settingsName(String root) async {
+    final path = settings;
+    final file = path == null ? null : await resolveFile(path);
+    return file == null
+        ? null
+        : p.split(p.relative(file, from: root)).join('/');
+  }
+
   /// Merges tasks in memory and creates a commit. Local files, the index and
   /// the branch stay the same.
   Future<_Plan> _merge(
@@ -144,6 +160,7 @@ class GitSyncProvider implements SyncProvider {
       await _checkLocalCommits(root, files, base: base, head: head);
     }
 
+    final settingsName = await _settingsName(root);
     final changes = <_Change>[];
     for (final MapEntry(key: name, value: store) in files.entries) {
       final before = await _git.read(root, base, name);
@@ -151,18 +168,34 @@ class GitSyncProvider implements SyncProvider {
       final current = await store.read();
       if (current == null && received == null) continue;
       // A missing file is not a request to remove all tasks from others.
-      final merged = mergeTasks(
-        base: before ?? '',
-        ours: current ?? before ?? '',
-        theirs: received ?? before ?? '',
-      );
-      changes.add((name: name, store: store, previous: current, next: merged));
+      final old = before ?? '';
+      final ours = current ?? old;
+      final theirs = received ?? old;
+      final String merged;
+      var isSent = true;
+      if (name == settingsName) {
+        final result = mergeSettings(base: old, ours: ours, theirs: theirs);
+        merged = result.text;
+        isSent = result.isValid;
+      } else {
+        merged = mergeTasks(base: old, ours: ours, theirs: theirs);
+      }
+      changes.add((
+        name: name,
+        store: store,
+        previous: current,
+        next: merged,
+        isSent: isSent,
+      ));
     }
 
     final commit = await _git.createCommit(
       root,
       parent: parent,
-      files: {for (final change in changes) change.name: change.next},
+      files: {
+        for (final change in changes)
+          if (change.isSent) change.name: change.next,
+      },
       message: message,
     );
     // Other files must be ready for this commit before it is sent.
@@ -224,12 +257,14 @@ class GitSyncProvider implements SyncProvider {
   };
 }
 
-/// A file to write: the text that was read and the merged one.
+/// A file to write: the text that was read and the merged one, which is only
+/// for this device if it is not [isSent].
 typedef _Change = ({
   String name,
   FileTaskStore store,
   String? previous,
   String next,
+  bool isSent,
 });
 
 typedef _Plan = ({String commit, List<_Change> changes});

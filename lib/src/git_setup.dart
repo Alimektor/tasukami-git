@@ -45,7 +45,12 @@ class GitSetupState {
   /// needs it.
   final bool needsAuthor;
 
+  /// Files with tasks.
   final List<GitSetupFile> files;
+
+  /// Whether there are shared settings here, in the repository, or in both.
+  /// They are merged without a question. The repository is more important.
+  final bool hasSettings;
 
   /// The last commit of the remote repository, or `null` if it is empty.
   final String? _remoteCommit;
@@ -58,6 +63,7 @@ class GitSetupState {
     required this.hasCommits,
     required this.needsAuthor,
     required this.files,
+    required this.hasSettings,
     required this._remoteCommit,
   });
 
@@ -75,6 +81,9 @@ class GitSetup {
   /// The same paths as in `GitSyncProvider`.
   final List<String> paths;
 
+  /// The same path as in `GitSyncProvider`.
+  final String? settings;
+
   /// Files near tasks that must never be committed, for example settings.
   /// Others in the directory are not committed too, but other programs can do
   /// it.
@@ -89,6 +98,7 @@ class GitSetup {
   /// with another [backend].
   GitSetup(
     this.paths, {
+    this.settings,
     this.ignored = const [],
     this.message = 'chore: Add tasks',
     Duration timeout = const Duration(minutes: 5),
@@ -148,9 +158,14 @@ class GitSetup {
     }
 
     final files = <GitSetupFile>[];
+    var hasSettings = false;
     for (final MapEntry(key: name, value: store) in local.files.entries) {
       final current = await store.read() ?? '';
       final remote = received[name] ?? '';
+      if (name == local.settings) {
+        hasSettings = _count(current) > 0 || _count(remote) > 0;
+        continue;
+      }
       files.add((
         name: name,
         localTasks: _count(current),
@@ -167,6 +182,7 @@ class GitSetup {
       hasCommits: local.hasCommits,
       needsAuthor: !await _git.hasAuthor(local.directory),
       files: List.unmodifiable(files),
+      hasSettings: hasSettings,
       remoteCommit: commit,
     );
   }
@@ -246,13 +262,15 @@ class GitSetup {
     }
     final directory = p.dirname(first);
     final files = <String, FileTaskStore>{};
-    for (final path in paths) {
+    String? settingsName;
+    for (final path in [...paths, ?settings]) {
       final file = await resolveFile(path);
       if (file == null || !p.isWithin(directory, file)) {
         throw SyncException('$path must be in $directory to synchronize it');
       }
-      files[p.split(p.relative(file, from: directory)).join('/')] =
-          FileTaskStore.fromPath(file);
+      final name = p.split(p.relative(file, from: directory)).join('/');
+      files[name] = FileTaskStore.fromPath(file);
+      if (path == settings) settingsName = name;
     }
 
     final root = await _git.rootOf(directory);
@@ -260,6 +278,7 @@ class GitSetup {
       return (
         directory: directory,
         files: files,
+        settings: settingsName,
         hasRepository: false,
         hasCommits: false,
         branch: '',
@@ -283,6 +302,7 @@ class GitSetup {
     return (
       directory: directory,
       files: files,
+      settings: settingsName,
       hasRepository: true,
       hasCommits: hasCommits,
       branch: branch,
@@ -351,7 +371,17 @@ class GitSetup {
           ? null
           : await _git.read(directory, parent, name);
       final String next;
-      if (received == null) {
+      if (name == local.settings) {
+        if (current == null && received == null) continue;
+        final result = mergeSettings(
+          base: '',
+          ours: received ?? '',
+          theirs: current ?? '',
+        );
+        // A mistake is not sent. The first synchronization works with it.
+        if (received == null && !result.isValid) continue;
+        next = result.isValid ? result.text : received!;
+      } else if (received == null) {
         // A new list can be empty, but the repository must have a commit.
         if (current == null && index > 0) continue;
         next = current ?? '';
@@ -435,6 +465,9 @@ class GitSetup {
 typedef _Local = ({
   String directory,
   Map<String, FileTaskStore> files,
+
+  /// The name of one of [files], or `null`.
+  String? settings,
   bool hasRepository,
   bool hasCommits,
   String branch,
