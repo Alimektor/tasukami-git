@@ -1,5 +1,9 @@
 # Changelog #
 
+## 0.1.4 ##
+
+- `GitSyncProvider` and `GitSetup` have the `settings` parameter: a file with settings for all devices, which is merged by keys.
+
 ## 0.1.3 ##
 
 - The default message of commits is `chore(tasukami): Sync update`.
