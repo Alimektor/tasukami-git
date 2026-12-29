@@ -1,5 +1,9 @@
 # Changelog #
 
+## 0.1.3 ##
+
+- The default message of commits is `chore(tasukami): Sync update`.
+
 ## 0.1.2 ##
 
 - Require Dart 3.14.
