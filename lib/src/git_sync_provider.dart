@@ -34,7 +34,7 @@ class GitSyncProvider implements SyncProvider {
   /// not used with another [backend].
   GitSyncProvider(
     this.paths, {
-    this.message = 'chore: Update tasks',
+    this.message = 'chore(tasukami): Sync update',
     Duration timeout = const Duration(minutes: 1),
     GitBackend? backend,
   }) : assert(paths.isNotEmpty),

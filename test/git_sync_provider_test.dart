@@ -167,7 +167,10 @@ void main() {
     await sync('laptop');
     expect(file('laptop').readAsLinesSync(), hasLength(10));
     expect(git('laptop', ['rev-list', '--merges', 'HEAD']), isEmpty);
-    expect(git('laptop', ['log', '-1', '--format=%s']), 'chore: Update tasks');
+    expect(
+      git('laptop', ['log', '-1', '--format=%s']),
+      'chore(tasukami): Sync update',
+    );
   });
 
   test('merges again if another device pushes at the same time', () async {
