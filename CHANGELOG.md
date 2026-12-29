@@ -1,5 +1,9 @@
 # Changelog #
 
+## 0.1.5 ##
+
+- The license is AGPL-3.0-or-later. Previous versions stay under GPL-3.0-or-later.
+
 ## 0.1.4 ##
 
 - `GitSyncProvider` and `GitSetup` have the `settings` parameter: a file with settings for all devices, which is merged by keys.
