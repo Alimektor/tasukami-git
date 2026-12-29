@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Checks the code that is being committed.
+#
+# Installation:
+#
+#   git config --local core.hooksPath .githooks
+#
+# Dart checks run in a temporary copy of the staged files, so changes that are
+# not staged do not affect the result.
+
+set -euo pipefail
+
+# Files that must work without dart:io and the git program, for example on
+# Android.
+readonly PURE_FILES=(lib/merge.dart lib/src/merge_tasks.dart)
+
+work_dir=""
+changed_dart_files=()
+
+print_info() {
+    echo "pre-commit: ${1}"
+}
+
+fail() {
+    echo "pre-commit: ${1}" >&2
+    exit 1
+}
+
+remove_work_dir() {
+    if [[ -n "${work_dir}" ]]; then
+        rm -rf "${work_dir}"
+    fi
+}
+
+is_code_changed() {
+    ! git --no-pager diff --cached --quiet -- \
+        'bin/*' '*.dart' pubspec.yaml analysis_options.yaml
+}
+
+# Deleted files are not included.
+find_changed_dart_files() {
+    local file
+    while IFS= read -r -d '' file; do
+        changed_dart_files+=("${file}")
+    done < <(git --no-pager diff --cached --name-only --diff-filter=d -z -- '*.dart')
+}
+
+# Copies the staged files to a temporary directory and goes there.
+enter_staged_copy() {
+    work_dir="$(mktemp -d)"
+    git checkout-index --all --prefix="${work_dir}/"
+    if [[ -f pubspec.lock ]]; then
+        cp pubspec.lock "${work_dir}/"
+    fi
+
+    # Git sets these variables for hooks. They should not affect the checks.
+    # The tests create repositories with their own authors.
+    unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX
+    unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE
+    cd "${work_dir}"
+}
+
+get_dependencies() {
+    dart pub get --offline >/dev/null 2>&1 ||
+        dart pub get >/dev/null ||
+        fail "dart pub get failed"
+}
+
+check_whitespace_and_conflicts() {
+    git --no-pager diff --cached --check ||
+        fail "there are conflict markers or extra spaces"
+}
+
+# This is a library: the command line interface is in tasukami-cli.
+check_no_cli() {
+    if [[ -e bin ]] || grep -n '^executables:' pubspec.yaml; then
+        fail "there must be no CLI: remove bin/ and executables"
+    fi
+}
+
+check_no_print() {
+    local not_comment='^([^/]|/[^/])*'
+    if grep -rnE --include='*.dart' "${not_comment}\bprint\(" lib; then
+        fail "the library must not use print"
+    fi
+}
+
+check_pure_files() {
+    if grep -nE "^(import|export) .*(dart:io|/git[a-z_]*\.dart)" "${PURE_FILES[@]}"; then
+        fail "merging must not use dart:io or the git program"
+    fi
+}
+
+# Checks only changed files, because old ones may have another format.
+check_format() {
+    if [[ ${#changed_dart_files[@]} -eq 0 ]]; then
+        return
+    fi
+    print_info "dart format"
+    dart format --output=none --set-exit-if-changed "${changed_dart_files[@]}" ||
+        fail "run 'dart format .' and stage the changes"
+}
+
+check_analysis() {
+    print_info "dart analyze"
+    dart analyze || fail "dart analyze found problems"
+}
+
+check_tests() {
+    print_info "dart test"
+    dart test --reporter=failures-only || fail "tests failed"
+}
+
+main() {
+    trap remove_work_dir EXIT
+    cd "$(git rev-parse --show-toplevel)"
+
+    check_whitespace_and_conflicts
+    if ! is_code_changed; then
+        return
+    fi
+
+    command -v dart >/dev/null 2>&1 || fail "dart is not found in PATH"
+    find_changed_dart_files
+    enter_staged_copy
+
+    # Fast checks go first.
+    check_no_cli
+    check_no_print
+    check_pure_files
+
+    get_dependencies
+    check_format
+    check_analysis
+    check_tests
+}
+
+main
