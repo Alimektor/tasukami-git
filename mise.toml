@@ -164,10 +164,11 @@ if git rev-parse --quiet --verify "refs/tags/${tag}" >/dev/null; then
     fail "tag ${tag} already exists"
 fi
 
-# A new clone does not have pubspec_overrides.yaml, as in GitHub Actions.
+# A new clone does not have pubspec_overrides.yaml, as in GitHub Actions. It is
+# temporary, so it does not need hooks from the template of the user.
 work_dir="$(mktemp -d)"
 trap 'rm -rf "${work_dir}"' EXIT
-git clone --quiet . "${work_dir}/package"
+git clone --quiet --template= . "${work_dir}/package"
 (cd "${work_dir}/package" && dart pub get >/dev/null && dart pub publish --dry-run) ||
     fail "the package is not ready for pub.dev"
 
