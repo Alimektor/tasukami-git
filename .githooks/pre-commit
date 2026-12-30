@@ -28,6 +28,7 @@ fail() {
 
 remove_work_dir() {
     if [[ -n "${work_dir}" ]]; then
+        cd / # Windows does not remove the current directory.
         rm -rf "${work_dir}"
     fi
 }
