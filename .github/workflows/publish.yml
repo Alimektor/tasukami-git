@@ -1,0 +1,23 @@
+name: Publish
+
+# "mise run tag" pushes the tag. Versions on pub.dev cannot be deleted.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/check.yml
+
+  # pub.dev trusts this repository and tags "v{{version}}", so there is no secret:
+  # Admin -> Automated publishing on the page of the package.
+  publish:
+    needs: check
+    permissions:
+      id-token: write # A temporary token for pub.dev.
+    uses: dart-lang/setup-dart/.github/workflows/publish.yml@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
+    with:
+      use-flutter: false
