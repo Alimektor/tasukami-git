@@ -1,5 +1,10 @@
 # Changelog #
 
+## 0.1.6 ##
+
+- `GitSetup` never removes a repository that Git can not read, for example one of another user or a damaged one. It stops with an error.
+- Synchronization stops with an error if a file on the server is not in UTF-8. Before, its text was damaged.
+
 ## 0.1.5 ##
 
 - The license is AGPL-3.0-or-later. Previous versions stay under GPL-3.0-or-later.
