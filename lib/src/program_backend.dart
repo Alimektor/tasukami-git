@@ -119,7 +119,15 @@ class ProgramBackend implements GitBackend {
       '--',
       name,
     ]);
-    return names.isEmpty ? null : _git(root, ['show', '$commit:$name']);
+    if (names.isEmpty) return null;
+    try {
+      return await _program.output(root, [
+        'show',
+        '$commit:$name',
+      ], isStrict: true);
+    } on FormatException catch (error) {
+      throw SyncException('$name is not in UTF-8', cause: error.message);
+    }
   }
 
   @override

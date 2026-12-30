@@ -57,6 +57,7 @@ abstract interface class GitBackend {
   Future<List<String>> filesOf(String root, String commit);
 
   /// Returns the text of a file in [commit], or `null` if there is no file.
+  /// Throws a [SyncException] if it is not in UTF-8, because it would be damaged.
   Future<String?> read(String root, String commit, String name);
 
   /// Creates a commit with [files] after [parent] and returns it. Other files

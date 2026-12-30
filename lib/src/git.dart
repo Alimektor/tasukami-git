@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 import 'package:tasukami_core/tasukami_core.dart';
@@ -18,13 +19,23 @@ class Git {
   const Git(this.timeout, {this.environment = const {}});
 
   /// Returns the output, or throws a [SyncException] if the command failed.
+  ///
+  /// Throws a [FormatException] if the output is not in UTF-8 and [isStrict].
+  /// Otherwise wrong bytes are replaced, so it is only for messages and names.
   Future<String> output(
     String directory,
     List<String> arguments, {
     String? index,
     String input = '',
+    bool isStrict = false,
   }) async {
-    final result = await run(directory, arguments, index: index, input: input);
+    final result = await run(
+      directory,
+      arguments,
+      index: index,
+      input: input,
+      isStrict: isStrict,
+    );
     if (result.exitCode != 0) throw failure(arguments.first, result);
     return result.output;
   }
@@ -42,6 +53,7 @@ class Git {
     List<String> arguments, {
     String? index,
     String input = '',
+    bool isStrict = false,
   }) async {
     final Process process;
     try {
@@ -61,7 +73,11 @@ class Git {
       throw SyncException('Can not run git', cause: error);
     }
     const decoder = Utf8Decoder(allowMalformed: true);
-    final output = process.stdout.transform(decoder).join();
+    // Decoded at the end, when somebody waits for a possible error.
+    final output = process.stdout.fold(
+      BytesBuilder(copy: false),
+      (bytes, part) => bytes..add(part),
+    );
     final error = process.stderr.transform(decoder).join();
     try {
       process.stdin.add(utf8.encode(input));
@@ -83,7 +99,12 @@ class Git {
         'git ${arguments.first} did not finish in ${timeout.inSeconds} s',
       );
     }
-    return (exitCode: exitCode, output: await output, error: await error);
+    final bytes = (await output).takeBytes();
+    return (
+      exitCode: exitCode,
+      output: isStrict ? utf8.decode(bytes) : decoder.convert(bytes),
+      error: await error,
+    );
   }
 }
 

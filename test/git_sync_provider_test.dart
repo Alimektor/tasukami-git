@@ -229,6 +229,20 @@ void main() {
     expect(file('phone').readAsStringSync(), 'One\nTwo\n');
   });
 
+  test('does not change a file that is not in UTF-8', () async {
+    // A word in windows-1251.
+    const bytes = [0xC4, 0xEE, 0xEC, 0x0A];
+    file('laptop').writeAsBytesSync(bytes);
+    git('laptop', ['commit', '--quiet', '-am', 'Manual']);
+    git('laptop', ['push', '--quiet']);
+    final sent = git('remote.git', ['rev-parse', 'main']);
+
+    file('phone').writeAsStringSync('One\nTwo\nPhone\n');
+    await expectLater(sync('phone'), throwsSync('TODO.txt is not in UTF-8'));
+    expect(git('remote.git', ['rev-parse', 'main']), sent);
+    expect(file('phone').readAsStringSync(), 'One\nTwo\nPhone\n');
+  });
+
   test('does not continue a merge of the user', () async {
     for (final device in ['laptop', 'phone']) {
       file(device).writeAsStringSync('One\nTwo\n$device\n');
