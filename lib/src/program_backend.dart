@@ -20,8 +20,15 @@ class ProgramBackend implements GitBackend {
 
   @override
   Future<String?> rootOf(String directory) async {
-    final root = await _find(directory, ['rev-parse', '--show-toplevel']);
-    return root == null ? null : Directory(root).resolveSymbolicLinks();
+    const arguments = ['rev-parse', '--show-toplevel'];
+    final result = await _run(directory, arguments);
+    if (result.exitCode == 0) {
+      return Directory(result.output.trim()).resolveSymbolicLinks();
+    }
+    // There can be a repository that Git refuses to use, for example because of
+    // its owner. It must not look like a missing one.
+    if (result.error.contains('not a git repository')) return null;
+    throw Git.failure(arguments.first, result);
   }
 
   @override

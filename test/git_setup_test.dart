@@ -228,6 +228,31 @@ void main() {
     await expectLater(setup().inspect(remote), throwsSync('have commits'));
   });
 
+  test('never removes a repository that Git can not read', () async {
+    file('TODO.txt').writeAsStringSync('One\n');
+    git('tasks', ['init', '--quiet', '-b', 'main']);
+    git('tasks', ['add', '.']);
+    git('tasks', ['commit', '--quiet', '-m', 'Only here']);
+    final commit = git('tasks', ['rev-parse', 'HEAD']);
+
+    for (final (name, text, message) in [
+      // Made by a newer version of Git.
+      ('config', '[core]\nrepositoryformatversion = 9\n', 'version'),
+      // Damaged: Git does not see that this is a repository.
+      ('HEAD', '', 'can not read'),
+    ]) {
+      final broken = file('.git/$name');
+      final previous = broken.readAsStringSync();
+      broken.writeAsStringSync(text);
+      await expectLater(() async {
+        await setup().connect(await setup().inspect(remote));
+      }(), throwsSync(message));
+      expect(broken.existsSync(), isTrue, reason: name);
+      broken.writeAsStringSync(previous);
+      expect(git('tasks', ['rev-parse', 'HEAD']), commit);
+    }
+  });
+
   test('removes a new repository after an error', () async {
     file('TODO.txt').writeAsStringSync('Mine\n');
     final state = await setup().inspect(remote);

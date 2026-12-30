@@ -20,7 +20,8 @@ typedef GitBranches = ({String? main, Map<String, String> commits});
 /// Methods throw a [SyncException] if they fail. Those that use the network
 /// must end in a reasonable time.
 abstract interface class GitBackend {
-  /// Returns the root of the repository with [directory], or `null`.
+  /// Returns the root of the repository with [directory], or `null` if there is
+  /// none. Throws a [SyncException] if there is one, but it can not be used.
   Future<String?> rootOf(String directory);
 
   /// Returns the last commit, or `null` if there are no commits yet.

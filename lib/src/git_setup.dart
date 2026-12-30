@@ -275,6 +275,14 @@ class GitSetup {
 
     final root = await _git.rootOf(directory);
     if (root == null) {
+      // A damaged repository. [_undo] would remove it with its commits.
+      final path = p.join(directory, '.git');
+      if (await FileSystemEntity.type(path, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        throw SyncException(
+          'Git can not read $path. Repair it, or move it to another place',
+        );
+      }
       return (
         directory: directory,
         files: files,
