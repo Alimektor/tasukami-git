@@ -30,8 +30,16 @@ void main() {
   Future<SyncState> sync(String device) async =>
       (await provider(device).sync()).state;
 
-  void clone(String device) {
-    git('', ['clone', '--quiet', 'remote.git', device]);
+  // Git for Windows sets "core.autocrlf" to true, other tests need one result.
+  void clone(String device, {bool autocrlf = false}) {
+    git('', [
+      'clone',
+      '--quiet',
+      '-c',
+      'core.autocrlf=$autocrlf',
+      'remote.git',
+      device,
+    ]);
     git(device, ['config', 'user.name', device]);
     git(device, ['config', 'user.email', '$device@example.com']);
     git(device, ['config', 'commit.gpgSign', 'false']);
@@ -70,6 +78,26 @@ void main() {
     final head = git('phone', ['rev-parse', 'HEAD']);
     expect(await sync('phone'), SyncState.synced);
     expect(git('phone', ['rev-parse', 'HEAD']), head);
+  });
+
+  test('works with "core.autocrlf", as in Git for Windows', () async {
+    clone('windows', autocrlf: true);
+    expect(file('windows').readAsStringSync(), 'One\r\nTwo\r\n');
+    expect((await provider('windows').status()).state, SyncState.synced);
+
+    file('windows').writeAsStringSync('One\r\nTwo\r\nWindows\r\n');
+    file('phone').writeAsStringSync('x One\nTwo\n');
+    expect(await sync('phone'), SyncState.synced);
+    expect(await sync('windows'), SyncState.synced);
+    expect(await sync('phone'), SyncState.synced);
+    expect(file('phone').readAsStringSync(), 'x One\nTwo\nWindows\n');
+    expect(file('windows').readAsLinesSync(), ['x One', 'Two', 'Windows']);
+    expect(git('windows', ['status', '--porcelain']), isEmpty);
+
+    // Ends of lines are not a change.
+    final head = git('windows', ['rev-parse', 'HEAD']);
+    expect(await sync('windows'), SyncState.synced);
+    expect(git('windows', ['rev-parse', 'HEAD']), head);
   });
 
   test('merges tasks changed on both devices', () async {
