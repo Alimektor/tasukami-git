@@ -4,8 +4,8 @@ import 'package:path/path.dart' as p;
 import 'package:tasukami_core/tasukami_core_io.dart';
 import 'package:tasukami_git/src/git.dart';
 import 'package:tasukami_git/src/git_backend.dart';
-import 'package:tasukami_git/src/merge_tasks.dart';
 import 'package:tasukami_git/src/program_backend.dart';
+import 'package:tasukami_git/src/synced_files.dart';
 
 /// Which tasks to use if they are both in local files and in the repository.
 enum TaskSource {
@@ -151,7 +151,7 @@ class GitSetup {
       received = await _git.withRemote(url, branch, (root, commit) async {
         await _checkOtherFiles(root, commit, local);
         return {
-          for (final name in local.files.keys)
+          for (final name in local.files.stores.keys)
             name: ?await _git.read(root, commit, name),
         };
       });
@@ -159,10 +159,11 @@ class GitSetup {
 
     final files = <GitSetupFile>[];
     var hasSettings = false;
-    for (final MapEntry(key: name, value: store) in local.files.entries) {
+    for (final MapEntry(key: name, value: store)
+        in local.files.stores.entries) {
       final current = await store.read() ?? '';
       final remote = received[name] ?? '';
-      if (name == local.settings) {
+      if (name == local.files.settings) {
         hasSettings = _count(current) > 0 || _count(remote) > 0;
         continue;
       }
@@ -256,22 +257,13 @@ class GitSetup {
   }
 
   Future<_Local> _open() async {
-    final first = await resolveFile(paths.first);
-    if (first == null) {
-      throw SyncException('There is no directory ${p.dirname(paths.first)}');
-    }
-    final directory = p.dirname(first);
-    final files = <String, FileTaskStore>{};
-    String? settingsName;
-    for (final path in [...paths, ?settings]) {
-      final file = await resolveFile(path);
-      if (file == null || !p.isWithin(directory, file)) {
-        throw SyncException('$path must be in $directory to synchronize it');
-      }
-      final name = p.split(p.relative(file, from: directory)).join('/');
-      files[name] = FileTaskStore.fromPath(file);
-      if (path == settings) settingsName = name;
-    }
+    final directory = await SyncedFiles.directoryOf(paths.first);
+    final files = await SyncedFiles.find(
+      directory,
+      paths,
+      settings: settings,
+      explain: (path) => '$path must be in $directory to synchronize it',
+    );
 
     final root = await _git.rootOf(directory);
     if (root == null) {
@@ -286,7 +278,6 @@ class GitSetup {
       return (
         directory: directory,
         files: files,
-        settings: settingsName,
         hasRepository: false,
         hasCommits: false,
         branch: '',
@@ -310,7 +301,6 @@ class GitSetup {
     return (
       directory: directory,
       files: files,
-      settings: settingsName,
       hasRepository: true,
       hasCommits: hasCommits,
       branch: branch,
@@ -340,10 +330,12 @@ class GitSetup {
     _Local local,
   ) async {
     final names = await _git.filesOf(repository, commit);
-    final own = {for (final name in local.files.keys) name.toLowerCase(): name};
+    final own = {
+      for (final name in local.files.stores.keys) name.toLowerCase(): name,
+    };
     final existing = <String>[];
     for (final name in names) {
-      if (local.files.containsKey(name)) continue;
+      if (local.files.stores.containsKey(name)) continue;
       if (own[name.toLowerCase()] case final expected?) {
         throw SyncException(
           'The repository has $name instead of $expected. Rename one of them',
@@ -364,24 +356,25 @@ class GitSetup {
   }
 
   /// Creates a commit with tasks after the remote one. Files are not changed.
-  Future<(String, List<_Change>)> _commit(
+  Future<(String, List<FileChange>)> _commit(
     _Local local,
     GitSetupState state,
     TaskSource source,
   ) async {
     final directory = local.directory;
     final parent = state._remoteCommit;
-    final changes = <_Change>[];
+    final changes = <FileChange>[];
     for (final (index, MapEntry(key: name, value: store))
-        in local.files.entries.indexed) {
+        in local.files.stores.entries.indexed) {
       final current = await store.read();
       final received = parent == null
           ? null
           : await _git.read(directory, parent, name);
       final String next;
-      if (name == local.settings) {
+      if (name == local.files.settings) {
         if (current == null && received == null) continue;
-        final result = mergeSettings(
+        final result = local.files.merge(
+          name,
           base: '',
           ours: received ?? '',
           theirs: current ?? '',
@@ -398,14 +391,19 @@ class GitSetup {
       } else {
         next = switch (source) {
           TaskSource.remote => received,
-          TaskSource.merged => mergeTasks(
-            base: '',
-            ours: received,
-            theirs: current,
-          ),
+          TaskSource.merged =>
+            local.files
+                .merge(name, base: '', ours: received, theirs: current)
+                .text,
         };
       }
-      changes.add((name: name, store: store, previous: current, next: next));
+      changes.add((
+        name: name,
+        store: store,
+        previous: current,
+        next: next,
+        isSent: true,
+      ));
     }
 
     final commit = await _git.createCommit(
@@ -417,9 +415,12 @@ class GitSetup {
     return (commit, changes);
   }
 
-  Future<List<String>> _write(String directory, List<_Change> changes) async {
+  Future<List<String>> _write(
+    String directory,
+    List<FileChange> changes,
+  ) async {
     final backups = <String>[];
-    for (final (:name, :store, :previous, :next) in changes) {
+    for (final (:name, :store, :previous, :next, isSent: _) in changes) {
       if (previous == next) continue;
       if (previous != null && _count(previous) > 0) {
         backups.add(await _backUp(directory, name, previous));
@@ -472,19 +473,9 @@ class GitSetup {
 
 typedef _Local = ({
   String directory,
-  Map<String, FileTaskStore> files,
-
-  /// The name of one of [files], or `null`.
-  String? settings,
+  SyncedFiles files,
   bool hasRepository,
   bool hasCommits,
   String branch,
   String? address,
-});
-
-typedef _Change = ({
-  String name,
-  FileTaskStore store,
-  String? previous,
-  String next,
 });

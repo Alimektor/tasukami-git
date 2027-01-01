@@ -1,9 +1,7 @@
-import 'package:path/path.dart' as p;
 import 'package:tasukami_core/tasukami_core_io.dart';
-import 'package:tasukami_git/src/git.dart';
 import 'package:tasukami_git/src/git_backend.dart';
-import 'package:tasukami_git/src/merge_tasks.dart';
 import 'package:tasukami_git/src/program_backend.dart';
+import 'package:tasukami_git/src/synced_files.dart';
 
 /// Synchronizes files with tasks using Git: the `git` program with its settings
 /// or another [GitBackend].
@@ -11,7 +9,7 @@ import 'package:tasukami_git/src/program_backend.dart';
 /// The repository must already exist, and its current branch must have an
 /// upstream. It is better to have a separate repository for tasks.
 ///
-/// Files with tasks are merged in memory with [mergeTasks], so they never have
+/// Files with tasks are merged in memory with `mergeTasks`, so they never have
 /// conflict markers. The result is one commit after the received ones, and the
 /// history is linear. It is sent before local files are changed, so nothing is
 /// lost if the application is killed at any moment.
@@ -56,7 +54,7 @@ class GitSyncProvider implements SyncProvider {
     final (root, files) = await _open();
     final conflicts = await _git.conflictsOf(root);
     if (conflicts.isNotEmpty) return SyncStatus.conflict(conflicts);
-    final hasChanges = await _git.hasChanges(root, files.keys);
+    final hasChanges = await _git.hasChanges(root, files.stores.keys);
     final (ahead, behind) = await _git.compare(
       root,
       await _headOf(root),
@@ -97,28 +95,19 @@ class GitSyncProvider implements SyncProvider {
     throw const SyncException('Tasks are being changed by another program');
   }
 
-  /// Returns the root of the repository and stores of files by their paths
-  /// relative to it.
-  Future<(String, Map<String, FileTaskStore>)> _open() async {
-    final first = await resolveFile(paths.first);
-    if (first == null) {
-      throw SyncException('There is no directory ${p.dirname(paths.first)}');
-    }
-    final directory = p.dirname(first);
+  /// Returns the root of the repository and files in it.
+  Future<(String, SyncedFiles)> _open() async {
+    final directory = await SyncedFiles.directoryOf(paths.first);
     final root = await _git.rootOf(directory);
     if (root == null) {
       throw SyncException('$directory is not in a Git repository');
     }
-
-    final files = <String, FileTaskStore>{};
-    for (final path in [...paths, ?settings]) {
-      final file = await resolveFile(path);
-      if (file == null || !p.isWithin(root, file)) {
-        throw SyncException('$path is not in the repository $root');
-      }
-      final name = p.split(p.relative(file, from: root)).join('/');
-      files[name] = FileTaskStore.fromPath(file);
-    }
+    final files = await SyncedFiles.find(
+      root,
+      paths,
+      settings: settings,
+      explain: (path) => '$path is not in the repository $root',
+    );
     return (root, files);
   }
 
@@ -133,19 +122,11 @@ class GitSyncProvider implements SyncProvider {
         'Run "git push --set-upstream origin HEAD" there',
       ));
 
-  Future<String?> _settingsName(String root) async {
-    final path = settings;
-    final file = path == null ? null : await resolveFile(path);
-    return file == null
-        ? null
-        : p.split(p.relative(file, from: root)).join('/');
-  }
-
   /// Merges tasks in memory and creates a commit. Local files, the index and
   /// the branch stay the same.
   Future<_Plan> _merge(
     String root,
-    Map<String, FileTaskStore> files, {
+    SyncedFiles files, {
     required String head,
     required String upstream,
   }) async {
@@ -160,9 +141,8 @@ class GitSyncProvider implements SyncProvider {
       await _checkLocalCommits(root, files, base: base, head: head);
     }
 
-    final settingsName = await _settingsName(root);
-    final changes = <_Change>[];
-    for (final MapEntry(key: name, value: store) in files.entries) {
+    final changes = <FileChange>[];
+    for (final MapEntry(key: name, value: store) in files.stores.entries) {
       final before = await _git.read(root, base, name);
       final received = await _git.read(root, parent, name);
       final current = await store.read();
@@ -171,21 +151,13 @@ class GitSyncProvider implements SyncProvider {
       final old = before ?? '';
       final ours = current ?? old;
       final theirs = received ?? old;
-      final String merged;
-      var isSent = true;
-      if (name == settingsName) {
-        final result = mergeSettings(base: old, ours: ours, theirs: theirs);
-        merged = result.text;
-        isSent = result.isValid;
-      } else {
-        merged = mergeTasks(base: old, ours: ours, theirs: theirs);
-      }
+      final merged = files.merge(name, base: old, ours: ours, theirs: theirs);
       changes.add((
         name: name,
         store: store,
         previous: current,
-        next: merged,
-        isSent: isSent,
+        next: merged.text,
+        isSent: merged.isValid,
       ));
     }
 
@@ -213,7 +185,7 @@ class GitSyncProvider implements SyncProvider {
   /// Local commits are replaced with one, so they must not have other files.
   Future<void> _checkLocalCommits(
     String root,
-    Map<String, FileTaskStore> files, {
+    SyncedFiles files, {
     required String base,
     required String head,
   }) async {
@@ -221,7 +193,7 @@ class GitSyncProvider implements SyncProvider {
       root,
       base,
       head,
-    )).difference(files.keys.toSet());
+    )).difference(files.stores.keys.toSet());
     if (others.isNotEmpty) {
       throw SyncException(
         'Local commits in $root change other files (${others.join(', ')}). '
@@ -252,19 +224,9 @@ class GitSyncProvider implements SyncProvider {
     return true;
   }
 
-  static Set<String> _namesOf(List<_Change> changes) => {
+  static Set<String> _namesOf(List<FileChange> changes) => {
     for (final change in changes) change.name,
   };
 }
 
-/// A file to write: the text that was read and the merged one, which is only
-/// for this device if it is not [isSent].
-typedef _Change = ({
-  String name,
-  FileTaskStore store,
-  String? previous,
-  String next,
-  bool isSent,
-});
-
-typedef _Plan = ({String commit, List<_Change> changes});
+typedef _Plan = ({String commit, List<FileChange> changes});
