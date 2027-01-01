@@ -1,5 +1,10 @@
 # Changelog #
 
+## 0.1.7 ##
+
+- Changes of other files are protected also if there are no tasks in the repository and on the device. Before, `ProgramBackend` did not check them.
+- Check an implementation of `GitBackend` with `package:tasukami_git/backend_checks.dart`.
+
 ## 0.1.6 ##
 
 - `GitSetup` never removes a repository that Git can not read, for example one of another user or a damaged one. It stops with an error.
