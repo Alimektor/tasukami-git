@@ -79,4 +79,6 @@ gitBackendChecks.forEach(
 
 ## License ##
 
+Copyright (C) 2025-2026 Alimektor
+
 [AGPL-3.0-or-later](LICENSE)
