@@ -52,6 +52,14 @@ GitSyncProvider(paths, backend: MyBackend());
 GitSetup(paths, backend: MyBackend());
 ```
 
+`package:tasukami_git/backend_checks.dart` has checks for tests of an implementation, mostly for errors: a wrong answer instead of an error damages files. The `git` program is necessary for them:
+
+```dart
+gitBackendChecks.forEach(
+  (name, check) => test(name, () => check(MyBackend())),
+);
+```
+
 ## Merging ##
 
 | Changes on two devices | Result |
