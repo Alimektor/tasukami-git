@@ -407,4 +407,18 @@ void main() {
       expect(sent(), contains('today'));
     });
   });
+
+  test('protects other files if there are no tasks anywhere', () async {
+    git('laptop', ['mv', 'TODO.txt', 'notes']);
+    git('laptop', ['commit', '--quiet', '-m', 'Notes']);
+    git('laptop', ['push', '--quiet']);
+    clone('tablet');
+    file('laptop', 'notes').writeAsStringSync('laptop');
+    git('laptop', ['commit', '--quiet', '-am', 'Change']);
+    git('laptop', ['push', '--quiet']);
+
+    file('tablet', 'notes').writeAsStringSync('tablet');
+    await expectLater(sync('tablet'), throwsSync('changes of other files'));
+    expect(file('tablet', 'notes').readAsStringSync(), 'tablet');
+  });
 }

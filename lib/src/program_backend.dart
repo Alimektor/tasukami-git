@@ -216,6 +216,7 @@ class ProgramBackend implements GitBackend {
     Set<String> names, {
     String? index,
   }) async {
+    if (names.isEmpty) return; // Otherwise Git takes all files.
     final entries = await _git(root, [
       'ls-tree',
       '--full-tree',
